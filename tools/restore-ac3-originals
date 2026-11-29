@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""restore-ac3-originals [--apply] [PATH-PREFIX ...]   (todo n4b3, 2026-11-26)
+
+Undoes tools/add-ac3-track: puts each untouched original from ARCHIVE back at its live path and
+drops the converted copy (original + an added AC3 track; nothing unique, the AC3 is regenerable).
+Dry run by default: prints what it would do. --apply does it.
+
+Per file it checks that the converted copy is exactly "original + added AC3": same duration
+(within 2 s), the first N audio streams are AC3, and the rest of the streams match the
+original's (type, codec) set. Anything else is reported and left alone. Files open in a Plex
+session right now are skipped (run again later). Afterwards each touched folder is rescanned in
+Plex (partial refresh), so items, watch state and progress stay as they are.
+
+PATH-PREFIX limits it to originals whose path (relative to /home/you/zfs/) starts with it,
+e.g. "tv/silicon valley".
+"""
+import json, os, subprocess, sys, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+
+ARCHIVE = "/home/you/zfs/.ac3-originals"
+ROOT = "/home/you/zfs/"
+PMS = "http://192.168.1.40:32400"
+TOKEN = open(os.path.expanduser("~/.plex_token")).read().strip()
+
+
+def pms(path, method="GET", **q):
+    q["X-Plex-Token"] = TOKEN
+    req = urllib.request.Request(f"{PMS}{path}?{urllib.parse.urlencode(q)}", method=method)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        body = r.read()
+    return ET.fromstring(body) if body.strip() else None
+
+
+def probe(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
+                         capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+def check(orig, conv):
+    a, b = probe(orig), probe(conv)
+    sa, sb = a["streams"], b["streams"]
+    n = len(sb) - len(sa)
+    if n < 1:
+        return f"converted has {len(sb)} streams vs original {len(sa)}"
+    if abs(float(a["format"]["duration"]) - float(b["format"]["duration"])) > 2:
+        return f"duration {a['format']['duration']} vs {b['format']['duration']}"
+    first_audio = [s["codec_type"] for s in sb].index("audio")
+    added = sb[first_audio:first_audio + n]
+    if any(s["codec_name"] != "ac3" for s in added):
+        return f"the first {n} audio streams aren't all AC3: {[s['codec_name'] for s in added]}"
+    rest = sb[:first_audio] + sb[first_audio + n:]
+    key = lambda s: (s["codec_type"], s["codec_name"])  # ffmpeg may regroup subs after the audio
+    if sorted(map(key, rest)) != sorted(map(key, sa)):
+        return "remaining streams don't match the original"
+    return None
+
+
+def main(argv):
+    apply = "--apply" in argv
+    prefixes = [p for p in argv if p != "--apply"]
+    playing = {p.get("file") for p in pms("/status/sessions").iter("Part")}
+    sections = [(loc.get("path").rstrip("/") + "/", d.get("key"))
+                for d in pms("/library/sections").iter("Directory") for loc in d.iter("Location")]
+    refresh, rc = {}, 0
+    for dirpath, _, files in os.walk(ARCHIVE):
+        for name in sorted(files):
+            orig = os.path.join(dirpath, name)
+            rel = os.path.relpath(orig, ARCHIVE)
+            if prefixes and not any(rel.startswith(p) for p in prefixes):
+                continue
+            live = os.path.join(ROOT, rel)
+            conv = os.path.splitext(live)[0] + ".mkv"
+            if not os.path.exists(conv):
+                print(f"MISSING converted copy, left alone: {conv}")
+                rc = 1
+                continue
+            if conv in playing or live in playing:
+                print(f"busy (playing in Plex), skipped: {conv}")
+                rc = 1
+                continue
+            err = check(orig, conv)
+            if err:
+                print(f"CHECK FAILED, left alone ({err}): {conv}")
+                rc = 1
+                continue
+            if not apply:
+                print(f"would restore: {live}")
+                continue
+            os.rename(orig, live)          # same dataset: atomic, replaces conv when the names match
+            if conv != live:
+                os.unlink(conv)            # e.g. an .avi original whose converted copy is .mkv
+            print(f"restored: {live}", flush=True)
+            for loc, key in sections:
+                if live.startswith(loc):
+                    refresh.setdefault(key, set()).add(os.path.dirname(live))
+    for key, dirs in refresh.items():
+        for d in sorted(dirs):
+            pms(f"/library/sections/{key}/refresh", path=d)
+    for d, _, _ in sorted(os.walk(ARCHIVE), reverse=True):  # drop now-empty archive folders
+        if d != ARCHIVE and apply and not os.listdir(d):
+            os.rmdir(d)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

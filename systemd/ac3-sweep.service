@@ -1,0 +1,10 @@
+[Unit]
+Description=Give DTS/TrueHD-only Plex files a Dolby Digital track and select it (77 WiiM can't decode DTS; todo yyhn)
+
+[Service]
+Type=oneshot
+# don't overlap the one-off bulk run
+ExecCondition=/bin/sh -c '! systemctl --user is-active -q yyhn-ac3.service'
+ExecStart="/home/you/Drive/life/home-automation/plex-htpc-setup/tools/ac3-sweep"
+Nice=19
+IOSchedulingClass=idle

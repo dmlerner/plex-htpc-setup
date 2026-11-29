@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""add-ac3-track FILE...   (todo yyhn, 2026-11-26)
+
+Why: the 77's sound comes from a WiiM Amp Ultra on the LG's HDMI ARC, and the WiiM can't decode DTS
+(or TrueHD). The native Plex app on the Chromecast bitstreams DTS untouched, so a DTS-only file plays
+silent on the 77 (the WiiM sits "paused"). Dolby Digital plays fine.
+
+What: for each file with no AC3/E-AC3 track and at least one DTS/TrueHD track, adds a Dolby Digital
+copy (AC3 640k, at most 5.1) of every DTS/TrueHD track, placed before the originals. The copy of the
+originally-default track becomes the default. Video, every original audio track, subtitles,
+attachments and chapters are stream-copied, so nothing is lost. The result is checked (duration,
+stream count) and swapped in. The original is moved to ARCHIVE (same ZFS dataset, so just a rename)
+for deletion once playback is confirmed. Rescan in Plex afterwards (section refresh with ?path=).
+"""
+import json, os, shutil, subprocess, sys
+
+WORK = "/home/you/zfs/.ac3-work"          # outside every Plex library path
+ARCHIVE = "/home/you/zfs/.ac3-originals"
+ROOT = "/home/you/zfs/"
+BAD = {"dts", "truehd"}
+
+
+def probe(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
+                         capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+def convert(f):
+    info = probe(f)
+    streams = info["streams"]
+    audio = [s for s in streams if s["codec_type"] == "audio"]
+    codecs = [s["codec_name"] for s in audio]
+    if any(c in ("ac3", "eac3") for c in codecs):
+        return f"skip (has Dolby {codecs}): {f}"
+    bad = [i for i, s in enumerate(audio) if s["codec_name"] in BAD]
+    if not bad:
+        return f"skip (no DTS/TrueHD {codecs}): {f}"
+    src_default = next((i for i, s in enumerate(audio) if s.get("disposition", {}).get("default")), 0)
+    default_k = bad.index(src_default) if src_default in bad else 0
+
+    os.makedirs(WORK, exist_ok=True)
+    tmp = os.path.join(WORK, os.path.splitext(os.path.basename(f))[0] + ".mkv")
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", f, "-map", "0:v?"]
+    for i in bad:
+        cmd += ["-map", f"0:a:{i}"]
+    cmd += ["-map", "0:a", "-map", "0:s?", "-map", "0:t?", "-map_chapters", "0", "-c", "copy"]
+    for k, i in enumerate(bad):
+        s = audio[i]
+        ch = min(int(s.get("channels") or 6), 6)
+        lang = s.get("tags", {}).get("language", "und")
+        cmd += [f"-c:a:{k}", "ac3", f"-b:a:{k}", "640k" if ch > 2 else "448k", f"-ac:a:{k}", str(ch),
+                f"-metadata:s:a:{k}", f"title=Dolby Digital {'5.1' if ch == 6 else f'{ch}ch'}",
+                f"-metadata:s:a:{k}", f"language={lang}",
+                f"-disposition:a:{k}", "default" if k == default_k else "0"]
+    for j in range(len(audio)):
+        cmd += [f"-disposition:a:{len(bad) + j}", "0"]
+    cmd.append(tmp)
+    subprocess.run(cmd, check=True)
+
+    new = probe(tmp)
+    d0, d1 = float(info["format"]["duration"]), float(new["format"]["duration"])
+    if abs(d0 - d1) > 2 or len(new["streams"]) != len(streams) + len(bad) \
+            or new["streams"][[s["codec_type"] for s in new["streams"]].index("audio")]["codec_name"] != "ac3":
+        os.unlink(tmp)
+        raise RuntimeError(f"check failed (dur {d0} vs {d1}, streams {len(streams)}+{len(bad)} vs {len(new['streams'])}): {f}")
+    shutil.copystat(f, tmp)
+    rel = os.path.relpath(f, ROOT)
+    dest_orig = os.path.join(ARCHIVE, rel)
+    os.makedirs(os.path.dirname(dest_orig), exist_ok=True)
+    if os.path.exists(dest_orig):
+        raise RuntimeError(f"archive copy already exists: {dest_orig}")
+    final = os.path.splitext(f)[0] + ".mkv"
+    os.rename(f, dest_orig)
+    shutil.move(tmp, final)
+    return f"done: {final} (+{len(bad)} AC3 from {[codecs[i] for i in bad]}; original: {dest_orig})"
+
+
+if __name__ == "__main__":
+    rc = 0
+    for f in sys.argv[1:]:
+        try:
+            print(convert(f), flush=True)
+        except Exception as e:  # keep going with the next file
+            print(f"ERROR: {e}", flush=True)
+            rc = 1
+    sys.exit(rc)

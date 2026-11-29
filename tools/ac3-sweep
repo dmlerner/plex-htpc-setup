@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""ac3-sweep [--dry-run]   (todo yyhn, 2026-11-26)
+
+Keeps every Movies / TV Shows / Standup item playable on the 77 (WiiM amp on HDMI ARC: no DTS/TrueHD):
+1. Any part whose audio is DTS/TrueHD only gets a Dolby Digital track via add-ac3-track.
+2. Any part whose *selected* audio stream is DTS/TrueHD while a Dolby (AC3/E-AC3) stream in the same
+   language exists gets the Dolby stream selected (PUT /library/parts/<id>?audioStreamID=...).
+Runs nightly from the systemd user timer ac3-sweep.timer. Log: journalctl --user -u ac3-sweep.
+"""
+import os, subprocess, sys, time, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+
+PMS = "http://127.0.0.1:32400"
+TOKEN = open(os.path.expanduser("~/.plex_token")).read().strip()
+LIBS = ("Movies", "TV Shows", "Standup")
+TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "add-ac3-track")
+BAD, DOLBY = {"dca", "dca-ma", "dts", "truehd"}, {"ac3", "eac3"}
+DRY = "--dry-run" in sys.argv
+
+
+def get(path, **q):
+    q["X-Plex-Token"] = TOKEN
+    with urllib.request.urlopen(f"{PMS}{path}?{urllib.parse.urlencode(q)}", timeout=120) as r:
+        return ET.fromstring(r.read())
+
+
+def put(path, **q):
+    q["X-Plex-Token"] = TOKEN
+    req = urllib.request.Request(f"{PMS}{path}?{urllib.parse.urlencode(q)}", method="PUT")
+    urllib.request.urlopen(req, timeout=60).read()
+
+
+def sections():
+    for d in get("/library/sections"):
+        if d.get("title") in LIBS:
+            yield d.get("key"), d.get("type")
+
+
+def items(key, kind):
+    t = {"movie": 1, "show": 4}[kind]
+    return list(get(f"/library/sections/{key}/all", type=t))
+
+
+def main():
+    convert, refresh_dirs = [], set()
+    for key, kind in sections():
+        for v in items(key, kind):
+            for m in v.findall("Media"):
+                if m.get("audioCodec") in BAD:
+                    for p in m.findall("Part"):
+                        convert.append((key, p.get("file")))
+    print(f"{len(convert)} DTS/TrueHD-only parts to convert", flush=True)
+    for key, f in convert:
+        if DRY:
+            print("would convert", f)
+            continue
+        r = subprocess.run([TOOL, f], capture_output=True, text=True)
+        print((r.stdout + r.stderr).strip(), flush=True)
+        if r.stdout.startswith("done"):
+            refresh_dirs.add((key, os.path.dirname(f)))
+    for key, d in sorted(refresh_dirs):
+        get(f"/library/sections/{key}/refresh", path=d)
+    if refresh_dirs:
+        time.sleep(120)  # let the scanner pick up the new streams before fixing selections
+
+    # 2. select Dolby where Plex still has DTS/TrueHD selected
+    fixed = 0
+    for key, kind in sections():
+        for v in items(key, kind):
+            m = v.find("Media")
+            # Media.audioCodec follows the part's primary audio stream, so only these can be wrong
+            if m is None or m.get("audioCodec") not in BAD:
+                continue
+            meta = get(f"/library/metadata/{v.get('ratingKey')}")
+            for p in meta.iter("Part"):
+                auds = [s for s in p.findall("Stream") if s.get("streamType") == "2"]
+                sel = next((s for s in auds if s.get("selected") == "1"), None)
+                if sel is None or sel.get("codec") not in BAD:
+                    continue
+                alt = next((s for s in auds if s.get("codec") in DOLBY
+                            and s.get("languageCode") == sel.get("languageCode")), None)
+                if alt is None:
+                    continue
+                print(f"select {alt.get('codec')} over {sel.get('codec')}: {p.get('file')}", flush=True)
+                if not DRY:
+                    put(f"/library/parts/{p.get('id')}", audioStreamID=alt.get("id"), allParts=1)
+                fixed += 1
+    print(f"selection fixes: {fixed}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

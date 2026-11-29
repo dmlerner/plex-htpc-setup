@@ -1,0 +1,32 @@
+#!/bin/bash
+# setup-tv SERIAL [HOST]
+# One-time install of TV Helper on a Google TV over an already-connected adb (SERIAL as in `adb devices`).
+# Installs the APK, grants the appops/permissions it needs, sets the shared token and starts the service.
+# HOST (default: the IP part of SERIAL) is where /health is checked afterwards, over the LAN.
+# The token lives in ~/.config/tv-helper/token (created here if missing, chmod 600); it is never printed.
+set -euo pipefail
+S=${1:?usage: setup-tv SERIAL [HOST]}
+HOST=${2:-${S%%:*}}
+PKG=com.doe.tvhelper
+HERE=$(cd "$(dirname "$0")" && pwd)
+APK=$HERE/app/build/outputs/apk/release/app-release.apk
+ADB=${ADB:-$HOME/.local/bin/adb}
+TOKF=$HOME/.config/tv-helper/token
+a() { "$ADB" -s "$S" "$@"; }
+
+[ -f "$APK" ] || (cd "$HERE" && ./gradlew -q testDebugUnitTest assembleRelease)
+if [ ! -s "$TOKF" ]; then
+    mkdir -p "$(dirname "$TOKF")"; umask 077
+    python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$TOKF"
+fi
+chmod 600 "$TOKF"
+
+a install -r "$APK"
+a shell appops set $PKG SYSTEM_ALERT_WINDOW allow      # background activity starts
+a shell appops set $PKG GET_USAGE_STATS allow          # /foreground
+a shell pm grant $PKG android.permission.WRITE_SECURE_SETTINGS   # /setting writes (DTS formats)
+a shell cmd notification allow_listener $PKG/.MediaListener      # /media, /media/control
+a shell dumpsys deviceidle whitelist +$PKG >/dev/null           # no Doze kills
+a shell am broadcast -f 0x20 -n $PKG/.ConfigReceiver --es token "$(cat "$TOKF")" | tail -1 | sed 's/data="[^"]*"/data=<set>/'
+sleep 3
+curl -s -m 5 "http://${HELPER_HOSTPORT:-$HOST:8765}/health"; echo

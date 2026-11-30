@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 
 ARCHIVE = "/home/you/zfs/.ac3-originals"
 ROOT = "/home/you/zfs/"
-PMS = "http://192.168.1.40:32400"
+PMS = "http://192.168.0.10:32400"
 TOKEN = open(os.path.expanduser("~/.plex_token")).read().strip()
 
 

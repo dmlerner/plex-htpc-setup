@@ -19,14 +19,16 @@ class FakeDevice : Device {
     override fun home(): String? { calls += "home"; return null }
     override fun foreground(): Map<String, Any?> = mapOf("package" to PLEX_PKG, "screen_on" to true)
     override fun media(): List<Map<String, Any?>> = listOf(mapOf("package" to PLEX_PKG, "state" to "playing", "position_ms" to 1000L))
+    override fun bluetooth(): Map<String, Any?> = mapOf("awake" to true, "playing" to true, "devices" to listOf(mapOf("mac" to "02:00:00:00:00:04", "name" to "WH-1000XM6", "major" to 1024, "connected" to true)))
     override fun mediaControl(pkg: String, action: String, posMs: Long?): String? { calls += "media $pkg $action $posMs"; return null }
     override fun getSetting(ns: String, name: String): String? = settings["$ns/$name"]
     override fun putSetting(ns: String, name: String, value: String?): String? { if (value == null) settings.remove("$ns/$name") else settings["$ns/$name"] = value; return null }
+    override fun wifiAdb(on: Boolean): Map<String, Any?> { calls += "wifiAdb $on"; return mapOf("wifi_held" to on) }
     override fun status(): Map<String, Any?> = mapOf("overlay" to true)
 }
 
 class CoreTest {
-    private val lan = InetAddress.getByName("192.168.1.50")
+    private val lan = InetAddress.getByName("192.168.0.50")
     private val wan = InetAddress.getByName("8.8.8.8")
     private val dev = FakeDevice()
     private var tok: String? = "s3cret"
@@ -36,6 +38,12 @@ class CoreTest {
     private fun call(raw: String, peer: InetAddress = lan): Pair<Int, JSONObject> {
         val r = router.handle(req(raw), peer)
         return r.status to JSONObject(r.body)
+    }
+
+    @Test fun btNeedsTokenAndReturnsDevices() {
+        assertEquals(401, call("GET /bt HTTP/1.1\n\n").first)
+        val (st, j) = call("GET /bt?token=s3cret HTTP/1.1\n\n")
+        assertEquals(200, st); assertTrue(j.toString().contains("WH-1000XM6")); assertTrue(j.toString().contains("true"))
     }
 
     @Test fun parsesRequestLineQueryHeadersAndBody() {
@@ -57,7 +65,7 @@ class CoreTest {
     }
 
     @Test fun lanCheck() {
-        for (a in listOf("192.168.1.2", "10.0.0.1", "172.16.5.5", "127.0.0.1", "::1", "fd00::1", "fe80::1", "::ffff:192.168.1.3"))
+        for (a in listOf("192.168.0.2", "10.0.0.1", "172.16.5.5", "127.0.0.1", "::1", "fd00::1", "fe80::1", "::ffff:192.168.0.3"))
             assertTrue(a, isLan(InetAddress.getByName(a)))
         for (a in listOf("8.8.8.8", "100.64.0.1", "2001:4860::8888", "::ffff:8.8.8.8", "172.32.0.1"))
             assertFalse(a, isLan(InetAddress.getByName(a)))
@@ -134,6 +142,21 @@ class CoreTest {
         val (s, k) = call("POST /setting?name=encoded_surround_output_enabled_formats&value=5%2C6&token=s3cret HTTP/1.1\n\n")
         assertEquals(200, s); assertEquals("5,6", k.getString("value"))
         assertEquals(400, call("GET /setting?ns=root&name=x&token=s3cret HTTP/1.1\n\n").first)
+    }
+
+    @Test fun adbWifiSettingIsWritable() {
+        assertTrue("global/adb_wifi_enabled" in WRITABLE_SETTINGS)
+        assertEquals(403, call("POST /setting?name=adb_enabled&value=1&token=s3cret HTTP/1.1\n\n").first)
+        val (s, j) = call("POST /setting?name=adb_wifi_enabled&value=1&token=s3cret HTTP/1.1\n\n")
+        assertEquals(200, s); assertEquals("1", j.getString("value"))
+        assertEquals("1.3", VERSION)
+    }
+
+    @Test fun wifiAdbOnDemand() {
+        val (s, j) = call("POST /wifi-adb?on=1&token=s3cret HTTP/1.1\n\n")
+        assertEquals(200, s); assertEquals(true, j.getBoolean("wifi_held")); assertTrue("wifiAdb true" in dev.calls)
+        assertEquals(400, call("POST /wifi-adb?on=yes&token=s3cret HTTP/1.1\n\n").first)
+        assertEquals(401, call("POST /wifi-adb?on=1 HTTP/1.1\n\n").first)
     }
 
     @Test fun unknownPath() { assertEquals(404, call("GET /nope?token=s3cret HTTP/1.1\n\n").first) }

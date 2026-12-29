@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""tv77-audio: pick where the 77 plays sound, by hand (todo 3m6x, 2026-12-13).
+
+Replaces the polling auto-connect (tools/tv77-headphones, now disabled). Nothing here runs in the background:
+it does one thing when called (from the HA "77 Sound" buttons via AppDaemon app tv77_audio) and exits.
+
+  tv77-audio list              bonded devices on the 77's Chromecast, connected ones marked
+  tv77-audio use <name>        connect that pair (case-insensitive part of its name, e.g. xm6, bose),
+                               then disconnect any other headphones, so the sound moves to it
+  tv77-audio soundbar          disconnect all headphones: sound goes back over HDMI to the TV / WiiM
+
+How: adb to 192.168.0.210:5555 and btctl (../btctl, run as the shell uid, the only way to connect Bluetooth
+on this Chromecast). A pair is woken with `BtCtl wake` (SDP page first, no "disconnected" toast if it's off).
+If adb is gone (the Chromecast rebooted), it reopens it on the spot: TV Helper 1.3 holds Wi-Fi just long
+enough for Wireless debugging (POST /wifi-adb?on=1), tools/adb-77-revive runs `adb tcpip 5555`, then the
+helper lets Wi-Fi go again (on=0; the helper also auto-releases after 5 min). Adds ~30-60 s to that one tap.
+
+The last line printed is a short human status (HA shows it). Exit 0 = done, 1 = failed, 3 = pair didn't answer.
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+ETH = os.environ.get("TV77_ETH", "192.168.0.210")
+HOST = ETH + ":5555"
+ADB = os.environ.get("ADB", os.path.expanduser("~/.local/bin/adb"))
+HERE = os.path.dirname(os.path.realpath(__file__))
+DEX_LOCAL = os.path.join(HERE, "..", "btctl", "btctl.dex")
+DEX = "/data/local/tmp/btctl.dex"
+REVIVE = os.path.join(HERE, "adb-77-revive")
+TOKF = os.path.expanduser("~/.config/tv-helper/token")
+LOCK = os.path.expanduser("~/.local/state/wear-adb/lock")
+PERIPHERAL = 0x500          # remotes / keyboards: never touched
+WAKE_SECS = 10
+
+
+class Fail(Exception):
+    pass
+
+
+def adb(*args, timeout=25):
+    return subprocess.run([ADB, "-s", HOST, *args], capture_output=True, text=True, timeout=timeout)
+
+
+def adb_up() -> bool:
+    try:
+        subprocess.run([ADB, "connect", HOST], capture_output=True, timeout=10)
+        return adb("shell", "echo ok", timeout=10).stdout.strip() == "ok"
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def helper(path, method="GET"):
+    tok = open(TOKF).read().strip()
+    req = urllib.request.Request(f"http://{ETH}:8765{path}", method=method, headers={"X-Token": tok})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read())
+
+
+def reopen_adb():
+    """Chromecast rebooted: borrow Wi-Fi for Wireless debugging, run adb tcpip 5555 via adb-77-revive, give Wi-Fi back."""
+    try:
+        helper("/health")
+    except Exception:
+        raise Fail("The 77 isn't answering (off, or TV Helper not running)")
+    print("adb is gone (the Chromecast rebooted?): reopening it, about a minute", flush=True)
+    try:
+        helper("/wifi-adb?on=1", "POST")
+        for _ in range(30):
+            h = helper("/health")
+            if h.get("wifi_up") and str(h.get("adb_wifi_enabled")) == "1":
+                break
+            time.sleep(2)
+        time.sleep(3)          # let the mDNS advert appear
+        r = subprocess.run([REVIVE], capture_output=True, text=True, timeout=180)
+        print(r.stdout.strip(), flush=True)
+    finally:
+        try:
+            helper("/wifi-adb?on=0", "POST")
+        except Exception:
+            pass
+    if not adb_up():
+        raise Fail("Couldn't reopen adb on the 77 (see tools/adb-77-revive)")
+
+
+def btctl(*args, timeout=30):
+    return adb("shell", f"CLASSPATH={DEX} app_process / BtCtl {' '.join(args)}", timeout=timeout)
+
+
+def ensure_dex():
+    if adb("shell", f"ls {DEX}").returncode != 0:
+        adb("push", DEX_LOCAL, DEX)
+
+
+def bonded():
+    """[(mac, connected, major, name)] for bonded non-peripheral devices."""
+    r = btctl("list")
+    if r.returncode != 0:
+        raise Fail(f"btctl list failed: {r.stderr.strip()[:200]}")
+    out = []
+    for line in r.stdout.splitlines():
+        p = line.split("\t")
+        if len(p) < 4:
+            continue
+        mac, conn, major, name = p[0], p[1] == "1", int(p[2], 16), p[3]
+        if major != PERIPHERAL:
+            out.append((mac, conn, major, name))
+    return out
+
+
+def find(devs, want):
+    hits = [d for d in devs if want.lower() in d[3].lower()]
+    if not hits:
+        raise Fail(f"No paired device matches '{want}' (paired: {', '.join(d[3] for d in devs)})")
+    if len(hits) > 1:
+        exact = [d for d in hits if d[3].lower() == want.lower()]
+        if len(exact) != 1:
+            raise Fail(f"'{want}' matches {', '.join(d[3] for d in hits)}: be more specific")
+        hits = exact
+    return hits[0]
+
+
+def short(name):
+    return name.replace("Alex's ", "").replace(" by Shokz", "")
+
+
+def use(want):
+    devs = bonded()
+    mac, conn, _, name = find(devs, want)
+    if not conn:
+        r = btctl("wake", mac, str(WAKE_SECS), timeout=WAKE_SECS + 20)
+        if r.returncode == 3:
+            return 3, f"{short(name)} didn't answer: is it switched on and not busy with another device?"
+        if r.returncode != 0:
+            return 1, f"Connecting {short(name)} failed ({(r.stdout + r.stderr).strip()[:120]})"
+        for _ in range(20):                      # A2DP comes up a moment after the link
+            time.sleep(1)
+            if any(d[0] == mac and d[1] for d in bonded()):
+                break
+        else:
+            return 1, f"{short(name)} answered but didn't connect for audio"
+    for m, c, _, n in bonded():
+        if c and m != mac:
+            btctl("disconnect", m)
+    return 0, f"77 sound -> {short(name)}"
+
+
+def soundbar():
+    gone = []
+    for m, c, _, n in bonded():
+        if c:
+            btctl("disconnect", m)
+            gone.append(short(n))
+    return 0, "77 sound -> soundbar" + (f" (disconnected {', '.join(gone)})" if gone else "")
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ("list", "use", "soundbar") or (argv[1] == "use" and len(argv) < 3):
+        print(__doc__.split("\n\n")[1]); return 2
+    try:
+        if not adb_up():
+            reopen_adb()
+        os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+        with open(LOCK, "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                ensure_dex()
+                if argv[1] == "list":
+                    for m, c, _, n in bonded():
+                        print(f"{'*' if c else ' '} {n}  ({m})")
+                    code, msg = 0, "listed"
+                elif argv[1] == "use":
+                    code, msg = use(" ".join(argv[2:]))
+                else:
+                    code, msg = soundbar()
+            finally:
+                subprocess.run([ADB, "disconnect", HOST], capture_output=True, timeout=10)
+    except Fail as e:
+        code, msg = 1, str(e)
+    except subprocess.TimeoutExpired as e:
+        code, msg = 1, f"Timed out talking to the 77 ({e.cmd[-1] if e.cmd else ''})"
+    print(msg)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

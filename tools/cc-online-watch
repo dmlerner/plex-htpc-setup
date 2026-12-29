@@ -1,0 +1,47 @@
+#!/bin/bash
+# cc-online-watch   (todo w0nr, 2026-12-01; retargeted by 8daf, 2026-12-04)
+#
+# Waits for one of Alex's offline Chromecasts with Google TV (the 55 office ones) to come back on the
+# network, then starts the Claude re-check tasks that wait for it, and turns itself off:
+#   xr7e  silent plex-play test of the native-app HA link on the 55, add it to NATIVE_VIA_HA (todo 8daf)
+#   2xz8  install adb + TV Helper on it (replaces w5g1, todo w0nr)
+# Those tasks sit Claude-assigned and snoozed (hide-until a fallback date) so the dispatcher leaves them
+# open when their parent closes; an unassigned, unsnoozed target gets ticked with its parent (w5g1 did).
+# Firing clears the snooze, which starts them at once.
+# Run by cc-online-watch.timer every 10 minutes. Read-only: it pings, browses mDNS and reads HA state.
+#
+# "Back" = any of: ping answers at a known address (.206 = 55 office, .228 = "55-Chromecast"),
+# HA remote.55_office is not unavailable, or a _googlecast advert with md=Chromecast whose name isn't "77".
+set -uo pipefail
+TODO="/home/you/Drive/life/personal/magic-todo/bin/todo"
+HA="$HOME/.claude/skills/home-assistant/ha"
+CWD="/home/you/Drive/life/home-automation/plex-htpc-setup"
+RECHECK=${CC_WATCH_TASKS:-"xr7e 2xz8"}
+STATE=$HOME/.local/state/cc-online-watch
+mkdir -p "$STATE"
+
+hit=""
+for ip in 192.168.0.206 192.168.0.228; do
+    ping -c1 -W2 "$ip" >/dev/null 2>&1 && hit="$hit ping:$ip"
+done
+st=$("$HA" state remote.55_office 2>/dev/null | awk '{print $2}')
+[ -n "$st" ] && [ "$st" != unavailable ] && hit="$hit ha:remote.55_office=$st"
+adv=$(timeout 8 avahi-browse -rtp _googlecast._tcp 2>/dev/null | grep '^=' | grep IPv4 \
+      | grep '"md=Chromecast"' | grep -v '"fn=77"' | awk -F';' '{print $8}' | sort -u | tr '\n' ' ')
+[ -n "$adv" ] && hit="$hit mdns:$adv"
+
+if [ -z "$hit" ]; then
+    echo "cc-online-watch: none back yet"
+    exit 0
+fi
+echo "cc-online-watch: back:$hit"
+[ "${CC_WATCH_DRY:-}" = 1 ] && exit 0
+ok=1
+for t in $RECHECK; do
+    "$TODO" edit "$t" --add-note "cc-online-watch $(date '+%F %H:%M') saw:$hit" </dev/null
+    "$TODO" edit "$t" --hide-until none --assign claude --cwd "$CWD" </dev/null || ok=0
+done
+[ "$ok" = 1 ] && {
+    date '+%F %T' > "$STATE/fired"
+    systemctl --user disable --now cc-online-watch.timer
+}

@@ -15,8 +15,8 @@ Todo task 6c7s. The research sources are listed at the bottom.
 
 | TV | Device | Launcher | ADB |
 |---|---|---|---|
-| 77 (living room, LG OLED77C2) | Chromecast with Google TV 4K ("sabrina"), 192.168.1.210 | **Projectivy installed**, but the override only half works: Home Assistant history shows the stock Google TV home (`launcherx`) on about half of the wake-ups since October. | Off. No port 5555, no wireless debugging. |
-| 55 office (LG OLED55C9) | Chromecast with Google TV 4K, 192.168.1.206 | Stock Google TV home. **Projectivy is now installed** (today, via Home Assistant). The override is not on yet. | Off |
+| 77 (living room, LG OLED77C2) | Chromecast with Google TV 4K ("sabrina"), 192.168.0.210 | **Projectivy installed**, but the override only half works: Home Assistant history shows the stock Google TV home (`launcherx`) on about half of the wake-ups since October. | Off. No port 5555, no wireless debugging. |
+| 55 office (LG OLED55C9) | Chromecast with Google TV 4K, 192.168.0.206 | Stock Google TV home. **Projectivy is now installed** (today, via Home Assistant). The override is not on yet. | Off |
 
 Both are paired with Home Assistant's "Android TV Remote" integration (`remote.77`, `remote.55_office`; `media_player.77` and `media_player.55_office_2` report the app in the foreground).
 

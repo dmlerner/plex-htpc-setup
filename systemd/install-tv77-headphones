@@ -1,0 +1,8 @@
+#!/bin/bash
+# Installs and starts tv77-headphones.service (user unit). Rebuild step for a fresh desktop.
+set -euo pipefail
+cd "$(dirname "$0")"
+command cp -f tv77-headphones.service ~/.config/systemd/user/ </dev/null
+mkdir -p ~/.config/tv77-headphones
+systemctl --user daemon-reload
+systemctl --user enable --now tv77-headphones.service

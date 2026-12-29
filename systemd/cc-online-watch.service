@@ -1,0 +1,7 @@
+[Unit]
+Description=Start the adb + TV Helper install job when a 55 Chromecast is back online (todo w0nr)
+
+[Service]
+Type=oneshot
+ExecStart="/home/you/Drive/life/home-automation/plex-htpc-setup/tools/cc-online-watch"
+TimeoutStartSec=60

@@ -21,10 +21,12 @@ if [ ! -s "$TOKF" ]; then
 fi
 chmod 600 "$TOKF"
 
+# 1.1 holds Wi-Fi for wireless debugging with normal permissions only: nothing new to grant here.
 a install -r "$APK"
 a shell appops set $PKG SYSTEM_ALERT_WINDOW allow      # background activity starts
 a shell appops set $PKG GET_USAGE_STATS allow          # /foreground
 a shell pm grant $PKG android.permission.WRITE_SECURE_SETTINGS   # /setting writes (DTS formats)
+a shell pm grant $PKG android.permission.BLUETOOTH_CONNECT       # 1.2 /bt (headphone auto-connect)
 a shell cmd notification allow_listener $PKG/.MediaListener      # /media, /media/control
 a shell dumpsys deviceidle whitelist +$PKG >/dev/null           # no Doze kills
 a shell am broadcast -f 0x20 -n $PKG/.ConfigReceiver --es token "$(cat "$TOKF")" | tail -1 | sed 's/data="[^"]*"/data=<set>/'

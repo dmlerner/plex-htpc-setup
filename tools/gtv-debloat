@@ -1,0 +1,93 @@
+#!/bin/bash
+# gtv-debloat status|apply|restore [host]     (todo 0103, 2026-12-04)
+#
+# Disables the telemetry/ad/preload packages in gtv-debloat.list on a Chromecast with Google TV over adb,
+# the CleanYourTV "keep-cast" way: pm disable-user --user 0, never uninstall, so `restore` undoes it.
+# Host defaults to the 77 (192.168.0.210:5555). The 55 is 192.168.0.206:5555 once it has adb.
+#
+# Guards for apply (careful mode):
+#   - refuses while anything is PLAYING or the box is awake (someone may be watching); --force skips this
+#   - refuses on a build other than the one the list was tested on; --any-build skips this
+#   - small batches (4) with a 20 s pause and an uptime check: CleanYourTV saw a 21-package batch reboot the
+#     stick and lose most of the disables (package-restrictions.xml is written asynchronously)
+#   - stops at the first sign of a reboot and says so
+# Every package this tool disabled is logged to ~/.local/state/gtv-debloat/<host>.disabled; restore re-enables
+# exactly those. Afterwards it checks that Cast (port 8008), the HA remote service and the Cast receiver
+# are still up.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+LIST=$HERE/gtv-debloat.list
+ADB=${ADB:-$HOME/.local/bin/adb}
+LOCK=$HOME/.local/state/wear-adb/lock
+STATE=$HOME/.local/state/gtv-debloat
+TESTED_BUILD=UTTC.250917.004
+BATCH=4; PAUSE=20
+
+cmd=${1:-status}; shift || true
+HOST=192.168.0.210; FORCE=0; ANYBUILD=0
+for a in "$@"; do case $a in
+    --force) FORCE=1 ;; --any-build) ANYBUILD=1 ;; -*) echo "unknown flag $a" >&2; exit 2 ;; *) HOST=$a ;;
+esac; done
+IP=${HOST%%:*}; SER=$IP:5555
+mkdir -p "$STATE"; LOG=$STATE/$IP.disabled
+
+A() { timeout 20 "$ADB" -s "$SER" "$@" </dev/null 2>/dev/null | tr -d '\r'; }
+die() { echo "gtv-debloat: $*" >&2; exit 1; }
+pkgs() { grep -v '^\s*#' "$LIST" | sed 's/#.*//' | awk 'NF{print $1}'; }
+uptime_s() { A shell cut -d. -f1 /proc/uptime; }
+connected() { timeout 8 "$ADB" connect "$SER" >/dev/null 2>&1; [ "$(timeout 5 "$ADB" -s "$SER" get-state 2>/dev/null)" = device ]; }
+state_of() {  # enabled|disabled|absent
+    local p=$1
+    if ! A shell pm list packages -u "$p" | grep -qx "package:$p"; then echo absent
+    elif A shell pm list packages -d "$p" | grep -qx "package:$p"; then echo disabled
+    else echo enabled; fi
+}
+health() {
+    local ok=0
+    if curl -s -m 5 "http://$IP:8008/setup/eureka_info" | grep -q '"name"'; then echo "  cast 8008: ok"; else echo "  cast 8008: NOT ANSWERING"; ok=1; fi
+    for p in com.google.android.apps.mediashell com.google.android.tv.remote.service com.spocky.projengmenu; do
+        if [ -n "$(A shell pidof "$p")" ]; then echo "  $p: running"; else echo "  $p: not running"; [ "$p" = com.spocky.projengmenu ] || ok=1; fi
+    done
+    echo "  home: $(A shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tail -1)"
+    echo "  a11y: $(A shell settings get secure enabled_accessibility_services)"
+    return $ok
+}
+
+connected || die "no adb on $SER"
+case $cmd in
+status)
+    echo "$SER build $(A shell getprop ro.build.id), up $(( $(uptime_s) / 3600 )) h"
+    for p in $(pkgs); do printf '  %-55s %s\n' "$p" "$(state_of "$p")"; done
+    health; exit 0 ;;
+apply)
+    build=$(A shell getprop ro.build.id)
+    [ "$build" = "$TESTED_BUILD" ] || [ $ANYBUILD = 1 ] || die "build $build is not the tested $TESTED_BUILD (--any-build to go anyway)"
+    if [ $FORCE = 0 ]; then
+        A shell dumpsys media_session | grep -q 'state=PLAYING' && die "something is PLAYING on $IP; not touching it (--force to override)"
+        A shell dumpsys power | grep -q 'mWakefulness=Awake' && die "$IP is awake (TV on); not touching it (--force to override)"
+    fi
+    exec 9>"$LOCK"; flock -w 300 9 || die "adb lock busy"
+    todo=(); for p in $(pkgs); do [ "$(state_of "$p")" = enabled ] && todo+=("$p"); done
+    [ ${#todo[@]} = 0 ] && { echo "nothing to disable"; health; exit $?; }
+    up0=$(uptime_s); echo "$(date -Is) apply on $SER ($build), ${#todo[@]} packages, uptime ${up0}s"
+    i=0
+    for p in "${todo[@]}"; do
+        out=$(A shell pm disable-user --user 0 "$p")
+        echo "  $p: $out"
+        [ "$(state_of "$p")" = disabled ] && echo "$(date -Is) $p" >>"$LOG"
+        i=$((i+1))
+        if [ $((i % BATCH)) = 0 ] || [ $i = ${#todo[@]} ]; then
+            sleep $PAUSE
+            connected || die "lost adb after $i packages (rebooting?). Check with: $0 status $IP"
+            up=$(uptime_s); [ -n "$up" ] && [ "$up" -ge "$up0" ] || die "uptime went back ($up0 -> $up s): the box rebooted. Run: $0 status $IP"
+        fi
+    done
+    echo "health after apply:"; health; exit $? ;;
+restore)
+    [ -s "$LOG" ] || die "no record of packages disabled on $IP ($LOG)"
+    exec 9>"$LOCK"; flock -w 300 9 || die "adb lock busy"
+    for p in $(awk '{print $2}' "$LOG" | sort -u); do echo "  $p: $(A shell pm enable --user 0 "$p")"; done
+    command mv -f "$LOG" "$LOG.restored-$(date +%Y%m%d-%H%M)" </dev/null
+    health; exit $? ;;
+*) echo "usage: $0 status|apply|restore [host] [--force] [--any-build]" >&2; exit 2 ;;
+esac

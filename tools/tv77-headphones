@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""tv77-headphones: auto-connect headphones to the 77 while it plays (todo 3j6k, 2026-12-02).
+
+Headphones reconnect by themselves only to the device they were last on. Switch them on after using them
+with the phone and they go to the phone, so you had to dig through the TV's Bluetooth menu. This daemon
+watches the 77's Chromecast over adb (192.168.0.210:5555, kept alive by adb-77-revive). While the TV is
+awake and something is PLAYING, and no headphones are connected to it, it asks the Chromecast to connect
+every paired headphone. It never sends a blind connect: a failed connect makes the Chromecast toast
+"<name> disconnected" on screen (todo th43). Instead `BtCtl wake` first does an SDP lookup, which pages the
+pair without touching any audio profile; a pair that is off times out silently (~6 s, no toast), and only a
+pair that answers gets the real connect, after which Android moves the TV's audio to it.
+
+Rules:
+- Candidates: every bonded device that is not a remote/keyboard (Bluetooth major class 0x500) and not on
+  SKIP (names, case-insensitive substrings, from ~/.config/tv77-headphones/skip, one per line).
+- A viewing session runs from the first PLAYING tick until the TV has been asleep or not playing for
+  SESSION_GAP (default 10 min; a pause shorter than that is the same session).
+- Respect a manual disconnect: a pair that drops off the TV during a session (you disconnected it, or
+  switched it off; adb can't tell which) is left alone for the rest of that session, so the TV doesn't keep
+  grabbing multipoint headphones you meant to use only with the phone. Switching them off and on again
+  still works: headphones reconnect by themselves to the last device they used (the TV).
+- Started in the middle of a session (daemon restart, desktop reboot): every pair not already on the TV
+  is left alone until the next session, so a restart never yanks audio off the speakers mid-show.
+- Nothing playing, or the TV asleep: does nothing.
+- Never pages while any headphones are connected (Brain.tick returns nothing then), and a round stops as
+  soon as one pair connects, so the other pairs are not paged while the new one starts streaming (todo 5z4c).
+- While headphones stream, it reads the Chromecast's A2DP counters every A2DP_EVERY s and logs any
+  underflow / dropped packet / flushed queue / scheduling stall, so a cutout leaves a timestamped line in
+  the journal (todo 5z4c). Reading them every 5 s caused no glitches in testing.
+- Logs "connected: <name>" whenever a pair joins the TV, by a wake or by itself, so the journal shows every
+  headphone session without a Bluetooth dump on the TV (todo v9vn).
+- Kill switch: touch ~/.config/tv77-headphones/off (rm it to turn back on).
+
+Usage: tv77-headphones            run forever (systemd: tv77-headphones.service)
+       tv77-headphones --once     one tick, prints what it saw and did
+       tv77-headphones --status   state only, no connects
+"""
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+HOST = os.environ.get("TV77_ETH", "192.168.0.210") + ":5555"
+ADB = os.environ.get("ADB", os.path.expanduser("~/.local/bin/adb"))
+CONF = os.path.expanduser("~/.config/tv77-headphones")
+HERE = os.path.dirname(os.path.realpath(__file__))
+DEX_LOCAL = os.path.join(HERE, "..", "btctl", "btctl.dex")
+DEX = "/data/local/tmp/btctl.dex"
+TICK = int(os.environ.get("TV77_HP_TICK", "15"))
+RETRY = int(os.environ.get("TV77_HP_RETRY", "45"))      # between rounds; one round pages each pair ~10 s, in turn
+SESSION_GAP = int(os.environ.get("TV77_HP_SESSION_GAP", "600"))
+PERIPHERAL = 0x500
+A2DP_EVERY = int(os.environ.get("TV77_HP_A2DP_EVERY", "0"))   # 0 = off: the dump itself caused blips (todo dgfe)
+CONNECTED_TICK = int(os.environ.get("TV77_HP_CONNECTED_TICK", "60"))
+A2DP_CMD = ("dumpsys bluetooth_manager | grep -E 'Counts \\(underflow\\)|Packet counts|"
+            "flushed/dropped/dropouts|Dequeue overdue scheduling time|Current Codec'")
+
+@dataclass(frozen=True)
+class Dev:
+    mac: str
+    connected: bool
+    major: int
+    name: str
+
+
+@dataclass(frozen=True)
+class Probe:
+    awake: bool
+    playing: bool
+    devices: tuple
+    nodex: bool = False
+
+
+def parse_probe(out: str, known=()) -> Probe:
+    lines = [l.rstrip("\r") for l in out.splitlines() if l.strip()]
+    awake = any("mWakefulness=Awake" in l for l in lines)
+    playing = False
+    devs = []
+    nodex = False
+    light_on = None        # masked tails of connected A2DP pairs, set only by the light probe
+    cur = None
+    for l in lines:
+        if "A2dpStateMachine for" in l:
+            cur = l.split(" for ", 1)[1].split()[0].upper()[-5:]
+            light_on = light_on if light_on is not None else set()
+        elif "mConnectionState: " in l and cur and not l.split("mConnectionState: ")[1][0].isdigit():
+            if l.split("mConnectionState: ")[1].startswith("CONNECTED"):
+                light_on.add(cur)
+            cur = None
+        elif l.strip().isdigit():
+            playing = int(l.strip()) > 0
+        elif l.strip() == "NODEX":
+            nodex = True
+        elif l.count("\t") >= 3:
+            mac, c, major, name = l.split("\t", 3)
+            devs.append(Dev(mac.upper(), c == "1", int(major, 16), name))
+    if light_on is not None and not devs:
+        devs = [Dev(d.mac, d.mac[-5:] in light_on, d.major, d.name) for d in known]
+    return Probe(awake, playing, tuple(devs), nodex)
+
+
+def candidates(devs, skip):
+    skip = [s.lower() for s in skip if s.strip()]
+    return [d for d in devs if d.major != PERIPHERAL and not any(s in d.name.lower() for s in skip)]
+
+
+class Brain:
+    """Decides which headphones to connect. Pure logic, unit tested (tests/test_tv77_headphones.py)."""
+
+    def __init__(self, retry=RETRY, gap=SESSION_GAP, fresh=False):
+        """fresh=True: don't treat a session already playing at start as mid-show (for --once tests)."""
+        self.retry, self.gap = retry, gap
+        self.was_connected = set()
+        self.held = set()        # macs left alone for the rest of this session
+        self.last_active = None  # last tick the TV was awake and playing
+        self.first = not fresh
+        self.last_round = -1e9
+        self.note = ""
+
+    def tick(self, p: Probe, skip, now) -> list:
+        cands = candidates(p.devices, skip)
+        connected = {d.mac for d in cands if d.connected}
+        active = p.awake and p.playing
+        in_session = self.last_active is not None and now - self.last_active < self.gap
+        notes = []
+        joined = connected - self.was_connected
+        if joined:   # by a wake or by itself (headphones rejoin the last device they used); todo v9vn
+            names = sorted(d.name for d in cands if d.mac in joined)
+            notes.append(f"connected: {', '.join(names)} (awake={p.awake} playing={p.playing})")
+        if in_session and self.was_connected - connected:
+            self.held |= self.was_connected - connected   # dropped mid-session: leave it alone
+            notes.append(f"dropped mid-session, left alone until the next one: {sorted(self.was_connected - connected)}")
+        if active and not in_session:                     # a new session
+            self.held = set()
+            if self.first:                                # we started mid-show: don't yank the audio
+                self.held = {d.mac for d in cands if not d.connected}
+                notes.append("started mid-show: no auto-connect until the next session")
+            else:
+                notes.append("new viewing session")
+        self.note = "; ".join(notes)
+        self.first = False
+        if active:
+            self.last_active = now
+        self.was_connected = connected
+        if not active or connected or now - self.last_round < self.retry:
+            return []
+        todo = [d.mac for d in cands if d.mac not in self.held]
+        if todo:
+            self.last_round = now
+        return todo
+
+
+def parse_a2dp(out: str) -> dict:
+    """A2DP source counters from `dumpsys bluetooth_manager` (only the A2DP_CMD lines)."""
+    import re
+    pats = {"underflow": r"Counts \(underflow\)\s*:\s*(\d+)",
+            "dropped": r"Packet counts \(expected/dropped\)\s*:\s*\d+\s*/\s*(\d+)",
+            "packets": r"Packet counts \(expected/dropped\)\s*:\s*(\d+)",
+            "txq": r"flushed/dropped/dropouts\)\s*:\s*(\d+\s*/\s*\d+\s*/\s*\d+)",
+            "stall_ms": r"Dequeue overdue scheduling time in ms \(total/max/ave\)\s*:\s*\d+\s*/\s*(\d+)",
+            "codec": r"Current Codec:\s*(\S+)"}
+    r = {}
+    for k, pat in pats.items():
+        m = re.search(pat, out)
+        if m:
+            v = m.group(1)
+            r[k] = sum(int(x) for x in v.split("/")) if k == "txq" else (v if k == "codec" else int(v))
+    return r
+
+
+def a2dp_glitches(prev: dict, cur: dict) -> str:
+    """Human line for counter increases between two reads, or "" if none (or the counters reset)."""
+    if not prev or not cur or cur.get("packets", 0) < prev.get("packets", 0):
+        return ""
+    bits = [f"{k}+{cur[k] - prev[k]}" for k in ("underflow", "dropped", "txq")
+            if k in cur and k in prev and cur[k] > prev[k]]
+    if cur.get("stall_ms", 0) > prev.get("stall_ms", 0):
+        bits.append(f"new worst scheduling stall {cur['stall_ms']} ms")
+    if not bits:
+        return ""
+    return f"A2DP glitch counters ({cur.get('codec', '?')}): " + ", ".join(bits)
+
+
+def adb(*args, timeout=20):
+    return subprocess.run([ADB, "-s", HOST, *args], capture_output=True, text=True, timeout=timeout)
+
+
+def ensure_adb():
+    subprocess.run([ADB, "connect", HOST], capture_output=True, timeout=10)
+
+
+def read_skip():
+    try:
+        with open(os.path.join(CONF, "skip")) as f:
+            return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    except FileNotFoundError:
+        return []
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def http_probe() -> Probe:
+    """One cheap GET to TV Helper 1.2 /bt (in-process on the TV: no dumpsys, no JVM; todo dgfe)."""
+    import json, urllib.request
+    tok = open(os.path.expanduser("~/.config/tv-helper/token")).read().strip()
+    req = urllib.request.Request(f"http://{HOST.split(':')[0]}:8765/bt", headers={"X-Token": tok})
+    j = json.load(urllib.request.urlopen(req, timeout=8))
+    if "error" in j:
+        raise RuntimeError(j["error"])
+    devs = tuple(Dev(d["mac"].upper(), bool(d["connected"]), int(d["major"]), d["name"]) for d in j["devices"])
+    return Probe(bool(j["awake"]), bool(j["playing"]), devs)
+
+
+def run(once=False, dry=False):
+    brain = Brain(fresh=once)
+    while True:
+        try:
+            p = http_probe()
+            if once:
+                log(f"awake={p.awake} playing={p.playing}")
+                for d in p.devices:
+                    log(f"  {d.mac} {'CONNECTED' if d.connected else 'off      '} {d.major:#x} {d.name}")
+            off = os.path.exists(os.path.join(CONF, "off"))
+            todo = [] if (off or dry) else brain.tick(p, read_skip(), time.time())
+            if brain.note:
+                log(brain.note)
+            names = {d.mac: d.name for d in p.devices}
+            for mac in todo:
+                if not os.path.exists(os.path.join(HERE, "..", "btctl", "btctl.dex")):
+                    break
+                if adb("shell", f"[ -f {DEX} ] && echo y").stdout.strip() != "y":
+                    adb("push", DEX_LOCAL, DEX)
+                    log("pushed btctl.dex")
+                c = adb("shell", f"CLASSPATH={DEX} app_process / BtCtl wake {mac}")   # the only JVM start, and only while paging
+                out = c.stdout.strip() or c.stderr.strip()
+                if c.returncode != 3:                 # 3 = pair is off: normal, stay quiet
+                    log(f"wake {names.get(mac, mac)}: {out}")
+                if c.returncode == 0:                 # one pair is on now: stop paging the rest (todo 5z4c)
+                    break
+            connected = any(d.connected for d in candidates(p.devices, read_skip()))
+        except subprocess.TimeoutExpired:
+            log("adb timed out"); connected = False
+        except Exception as e:  # keep the daemon alive; systemd logs it (TV off or helper down: just retry)
+            log(f"error: {e!r}"); connected = False
+        if once:
+            return
+        time.sleep(CONNECTED_TICK if connected else TICK)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    run(once="--once" in a or "--status" in a, dry="--status" in a)

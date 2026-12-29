@@ -11,8 +11,8 @@ android {
         applicationId = "com.doe.tvhelper"
         minSdk = 30
         targetSdk = 34          // the Chromecast with Google TV runs Android TV 14
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "1.3"
     }
     buildTypes {
         release { isMinifyEnabled = false }

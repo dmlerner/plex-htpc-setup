@@ -11,7 +11,7 @@ import java.security.MessageDigest
 const val PORT = 8765
 const val PLEX_PKG = "com.plexapp.android"
 const val START_PLAYBACK = "android.intent.extra.START_PLAYBACK"
-const val VERSION = "1.0"
+const val VERSION = "1.3"
 
 class Request(
     val method: String,
@@ -126,6 +126,7 @@ fun validPkg(p: String?): Boolean = p != null && Regex("[A-Za-z][A-Za-z0-9_]*(\\
 val WRITABLE_SETTINGS = setOf(
     "global/encoded_surround_output",
     "global/encoded_surround_output_enabled_formats",
+    "global/adb_wifi_enabled",      // 1.1: the desktop can re-trigger wireless debugging
 )
 
 /** What the router needs from the device. AndroidDevice implements it; tests use a fake. */
@@ -139,9 +140,13 @@ interface Device {
     fun home(): String?
     fun foreground(): Map<String, Any?>
     fun media(): List<Map<String, Any?>>
+    /** Bluetooth state for the headphone auto-connect: awake, bonded audio devices with connected flag. In-process, no dumpsys. */
+    fun bluetooth(): Map<String, Any?>
     fun mediaControl(pkg: String, action: String, posMs: Long?): String?
     fun getSetting(ns: String, name: String): String?
     fun putSetting(ns: String, name: String, value: String?): String?
+    /** 1.3: hold (on) or release (off) the Wi-Fi network request on demand; Wireless debugging turns on while held. */
+    fun wifiAdb(on: Boolean): Map<String, Any?>
     fun status(): Map<String, Any?>
 }
 
@@ -203,6 +208,12 @@ class Router(private val device: Device, private val token: () -> String?) {
         }
         "/foreground" -> Response(200, json(device.foreground()))
         "/media" -> Response(200, json(mapOf("sessions" to device.media())))
+        "/bt" -> Response(200, json(device.bluetooth()))
+        "/wifi-adb" -> {
+            mutating(req)
+            val on = when (need(req, "on")) { "1" -> true; "0" -> false; else -> throw BadRequest("on: 1|0") }
+            Response(200, json(mapOf("ok" to true) + device.wifiAdb(on)))
+        }
         "/media/control" -> {
             mutating(req)
             val a = need(req, "action")

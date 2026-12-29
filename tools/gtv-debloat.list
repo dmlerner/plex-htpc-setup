@@ -1,0 +1,31 @@
+# Packages gtv-debloat disables (pm disable-user --user 0; nothing is uninstalled).  todo 0103, 2026-12-04
+#
+# Source: CleanYourTV's list for this exact device and build, "debloat-keep-cast"
+#   https://github.com/Gathin23/cleanyourtv/blob/main/examples/google-chromecast-gtv-4k/debloat-keep-cast.txt
+#   (Chromecast with Google TV 4K "sabrina", Google TV 14, build UTTC.250917.004; same as the 77)
+#
+# Deliberately NOT here (see docs/google-tv-debloat.md):
+# - com.google.android.apps.tv.launcherx + com.google.android.tungsten.setupwraith: disabling them is the
+#   only way to kill the stock home for good, but setupwraith holds the Cast receiver's device keys, so
+#   phone casting and plex-play's Cast fallback break after the next reboot. Projectivy's override covers Home.
+# - com.google.android.apps.tv.dreamx / backdrop: screensaver is off anyway (adb-77-revive noambient);
+#   untested combo with launcherx kept as Home.
+# - com.google.android.katniss (Assistant/voice search), com.google.android.tv.remote.service (HA remote),
+#   com.google.android.apps.mediashell (Cast), com.android.vending, gms, the TV Helper, Projectivy.
+# - Private DNS ad blocking: can break ad-supported streams (Hulu) and HA lookups; not done.
+
+# Telemetry, feedback and ads
+com.google.android.feedback
+com.android.tv.feedbackconsent
+com.google.android.tv.remotecontrol.logging
+com.google.android.apps.tv.netoscope
+com.google.android.federatedcompute
+com.google.android.ondevicepersonalization.services
+com.google.android.adservices.api
+com.google.android.ext.adservices.api
+
+# Preloaded apps nobody here uses
+com.google.android.play.games
+com.google.android.videos
+com.android.printspooler
+com.google.android.marvin.talkback

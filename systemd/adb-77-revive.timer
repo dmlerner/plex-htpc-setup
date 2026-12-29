@@ -1,0 +1,9 @@
+[Unit]
+Description=adb-77-revive every 5 minutes (todo qsq1)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

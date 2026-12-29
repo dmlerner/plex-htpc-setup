@@ -1,0 +1,101 @@
+#!/bin/bash
+# adb-77-revive [--quiet]   (todo qsq1, 2026-12-01)
+#
+# Keeps adb on the 77's Chromecast reachable at 192.168.0.210:5555 (its Ethernet address) across reboots,
+# without anyone unplugging Ethernet.
+#
+# Why this is needed: Android TV 14 opens no adb TCP port after a reboot, and the shell may not set
+# persist.adb.tcp.port (SELinux: it falls under default_prop). What does come back by itself:
+#   - TV Helper 1.1 (../tv-helper) holds a Wi-Fi network request, so the Chromecast stays on Wi-Fi
+#     next to Ethernet. Once Wi-Fi is up it turns Wireless debugging on (adb_wifi_enabled=1).
+#   - Wireless debugging advertises a random TLS port by mDNS (_adb-tls-connect._tcp). This desktop's
+#     adb key is already paired with it ("always allow on this network").
+# This script finds that port (matched by the Chromecast's Wi-Fi MAC), connects, runs `adb tcpip 5555`
+# (which listens on every interface, Ethernet included) and checks 192.168.0.210:5555.
+# Restarting adbd on the TV does not touch playback. Nothing here changes a TV setting except
+# adb_wifi_enabled through the helper, the same as the helper does at boot, and screensaver_enabled=0
+# (no ambient mode; see noambient below).
+#
+# Run by adb-77-revive.timer every 5 minutes; it exits fast when 5555 already answers.
+set -uo pipefail
+ETH=${TV77_ETH:-192.168.0.210}
+WIFI_MAC=${TV77_WIFI_MAC:-02:00:00:00:00:01}
+ADB=${ADB:-$HOME/.local/bin/adb}
+TOKF=$HOME/.config/tv-helper/token
+LOCK=$HOME/.local/state/wear-adb/lock   # shared adb lock (watch/phone installs)
+QUIET=${1:-}
+
+log() { [ "$QUIET" = --quiet ] && [ "${2:-}" != force ] && return; echo "adb-77-revive: $1"; }
+ok5555() {
+    timeout 8 "$ADB" connect "$ETH:5555" >/dev/null 2>&1
+    [ "$(timeout 5 "$ADB" -s "$ETH:5555" get-state 2>/dev/null)" = device ]
+}
+helper() {  # helper GET|POST path
+    curl -s -m 5 -X "$1" -H "Authorization: Bearer $(cat "$TOKF")" "http://$ETH:8765$2"
+}
+# Android resets the helper's appops to default on every reboot (seen 2026-12-01, fmw8):
+# GET_USAGE_STATS (/foreground) and SYSTEM_ALERT_WINDOW (background activity starts).
+# pm grants (WRITE_SECURE_SETTINGS) and the notification listener do survive. Re-grant over adb
+# whenever /health says they're off.
+regrant() {
+    H=$(curl -s -m 5 "http://$ETH:8765/health")
+    echo "$H" | grep -q '"usage_access":false\|"overlay":false' || return 0
+    timeout 10 "$ADB" -s "$ETH:5555" shell 'appops set com.doe.tvhelper GET_USAGE_STATS allow;
+        appops set com.doe.tvhelper SYSTEM_ALERT_WINDOW allow' >/dev/null 2>&1
+    log "re-granted usage access + overlay appops" force
+}
+# No Google TV ambient mode (nature photos) when idle (todo 1hbt, 2026-12-01): with the screensaver off,
+# Android sleeps at screen_off_timeout (10 min idle) and CEC (hdmi_control_send_standby_on_sleep=to_tv)
+# turns the TV off. Google TV can switch it back on (Settings > Ambient mode), so re-assert it.
+# TV_AMBIENT_OFF=0 leaves it alone.
+noambient() {
+    [ "${TV_AMBIENT_OFF:-1}" = 1 ] || return 0
+    v=$(timeout 10 "$ADB" -s "$ETH:5555" shell settings get secure screensaver_enabled 2>/dev/null | tr -d '\r')
+    [ -z "$v" ] || [ "$v" = 0 ] && return 0
+    timeout 10 "$ADB" -s "$ETH:5555" shell settings put secure screensaver_enabled 0 >/dev/null 2>&1
+    log "screensaver (ambient mode) was $v; turned it off again" force
+}
+
+if ok5555; then log "$ETH:5555 ok"; regrant; noambient; exit 0; fi
+"$ADB" disconnect "$ETH:5555" >/dev/null 2>&1   # drop a stale 'offline' entry
+
+# The TV must be on the network at all (asleep or off: nothing to do now; the next run retries).
+if ! curl -s -m 4 "http://$ETH:8765/health" >/dev/null; then
+    log "77 Chromecast not answering on $ETH (off or asleep); retry later"; exit 0
+fi
+
+# Make sure Wireless debugging is on (Android turns it off whenever Wi-Fi drops).
+if [ -s "$TOKF" ]; then
+    H=$(helper GET /health)
+    if echo "$H" | grep -q '"adb_wifi_enabled":"\?0'; then
+        log "Wireless debugging off; asking TV Helper to turn it on"
+        helper POST "/setting?ns=global&name=adb_wifi_enabled&value=1" >/dev/null
+        sleep 6
+    fi
+fi
+
+# Find the Chromecast's wireless-debugging port: an _adb-tls-connect service on its Wi-Fi MAC.
+found=""
+while IFS=';' read -r flag _ proto _ _ _ _ ip port _; do
+    [ "$flag" = "=" ] && [ "$proto" = IPv4 ] || continue
+    ping -c1 -W1 "$ip" >/dev/null 2>&1
+    mac=$(ip neigh show "$ip" | awk '{for(i=1;i<=NF;i++) if($i=="lladdr") print $(i+1)}')
+    if [ "${mac,,}" = "${WIFI_MAC,,}" ]; then found="$ip:$port"; break; fi
+done < <(timeout 12 avahi-browse -rtp _adb-tls-connect._tcp 2>/dev/null)
+
+if [ -z "$found" ]; then
+    log "no wireless-debugging advert from the 77 (Wi-Fi down, or Wireless debugging refused on this AP)" force
+    exit 1
+fi
+
+log "wireless debugging at $found; switching adbd to tcp 5555"
+exec 9>"$LOCK"; flock -w 120 9 || { log "adb lock busy" force; exit 1; }
+timeout 10 "$ADB" connect "$found" >/dev/null 2>&1
+if [ "$(timeout 5 "$ADB" -s "$found" get-state 2>/dev/null)" != device ]; then
+    log "connect $found failed (not authorized?)" force; exit 1
+fi
+timeout 15 "$ADB" -s "$found" tcpip 5555 >/dev/null 2>&1
+sleep 4
+"$ADB" disconnect "$found" >/dev/null 2>&1
+if ok5555; then log "revived: $ETH:5555 device" force; regrant; noambient; exit 0; fi
+log "tcpip 5555 sent but $ETH:5555 still not answering" force; exit 1

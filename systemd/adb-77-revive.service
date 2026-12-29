@@ -1,0 +1,7 @@
+[Unit]
+Description=Bring adb on the 77 Chromecast back to 192.168.0.210:5555 after a reboot (todo qsq1)
+
+[Service]
+Type=oneshot
+ExecStart="/home/you/Drive/life/home-automation/plex-htpc-setup/tools/adb-77-revive" --quiet
+TimeoutStartSec=240
